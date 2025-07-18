@@ -9,9 +9,15 @@
 (define-constant ERR_ALREADY_VOTED (err u108))
 (define-constant ERR_PROPOSAL_NOT_PASSED (err u109))
 (define-constant ERR_ALREADY_EXECUTED (err u110))
+(define-constant ERR_RECURRING_PAYMENT_NOT_FOUND (err u111))
+(define-constant ERR_RECURRING_PAYMENT_INACTIVE (err u112))
+(define-constant ERR_RECURRING_PAYMENT_NOT_DUE (err u113))
+(define-constant ERR_RECURRING_PAYMENT_ALREADY_ACTIVE (err u114))
+(define-constant ERR_INVALID_FREQUENCY (err u115))
 
 (define-data-var next-family-id uint u1)
 (define-data-var next-proposal-id uint u1)
+(define-data-var next-recurring-payment-id uint u1)
 
 (define-map families 
   uint 
@@ -57,6 +63,28 @@
 
 (define-map proposal-votes 
   {proposal-id: uint, voter: principal} 
+  bool
+)
+
+(define-map recurring-payments 
+  uint 
+  {
+    family-id: uint,
+    creator: principal,
+    recipient: principal,
+    amount: uint,
+    description: (string-ascii 200),
+    frequency: uint,
+    next-payment-due: uint,
+    last-payment-block: uint,
+    total-payments-made: uint,
+    is-active: bool,
+    created-at: uint
+  }
+)
+
+(define-map family-recurring-payments 
+  {family-id: uint, payment-id: uint} 
   bool
 )
 
@@ -267,5 +295,188 @@
         false
       )
     false
+  )
+)
+
+(define-public (create-recurring-payment (recipient principal) (amount uint) (description (string-ascii 200)) (frequency uint))
+  (let 
+    (
+      (caller tx-sender)
+      (family-id (unwrap! (map-get? member-families caller) ERR_NOT_MEMBER))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+      (payment-id (var-get next-recurring-payment-id))
+      (member-info (unwrap! (map-get? family-members {family-id: family-id, member: caller}) ERR_NOT_MEMBER))
+    )
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> frequency u0) ERR_INVALID_FREQUENCY)
+    (asserts! (<= frequency u1440) ERR_INVALID_FREQUENCY)
+    (asserts! (get is-active member-info) ERR_NOT_MEMBER)
+    (map-set recurring-payments payment-id 
+      {
+        family-id: family-id,
+        creator: caller,
+        recipient: recipient,
+        amount: amount,
+        description: description,
+        frequency: frequency,
+        next-payment-due: (+ stacks-block-height frequency),
+        last-payment-block: u0,
+        total-payments-made: u0,
+        is-active: true,
+        created-at: stacks-block-height
+      }
+    )
+    (map-set family-recurring-payments {family-id: family-id, payment-id: payment-id} true)
+    (var-set next-recurring-payment-id (+ payment-id u1))
+    (ok payment-id)
+  )
+)
+
+(define-public (execute-recurring-payment (payment-id uint))
+  (let 
+    (
+      (payment-info (unwrap! (map-get? recurring-payments payment-id) ERR_RECURRING_PAYMENT_NOT_FOUND))
+      (family-id (get family-id payment-info))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+    )
+    (asserts! (get is-active payment-info) ERR_RECURRING_PAYMENT_INACTIVE)
+    (asserts! (>= stacks-block-height (get next-payment-due payment-info)) ERR_RECURRING_PAYMENT_NOT_DUE)
+    (asserts! (>= (get total-balance family-info) (get amount payment-info)) ERR_INSUFFICIENT_FUNDS)
+    (try! (as-contract (stx-transfer? (get amount payment-info) tx-sender (get recipient payment-info))))
+    (map-set recurring-payments payment-id 
+      (merge payment-info 
+        {
+          next-payment-due: (+ stacks-block-height (get frequency payment-info)),
+          last-payment-block: stacks-block-height,
+          total-payments-made: (+ (get total-payments-made payment-info) u1)
+        }
+      )
+    )
+    (map-set families family-id 
+      (merge family-info {total-balance: (- (get total-balance family-info) (get amount payment-info))})
+    )
+    (ok true)
+  )
+)
+
+(define-public (cancel-recurring-payment (payment-id uint))
+  (let 
+    (
+      (caller tx-sender)
+      (payment-info (unwrap! (map-get? recurring-payments payment-id) ERR_RECURRING_PAYMENT_NOT_FOUND))
+      (family-id (get family-id payment-info))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+    )
+    (asserts! (or (is-eq caller (get creator payment-info)) (is-eq caller (get admin family-info))) ERR_UNAUTHORIZED)
+    (asserts! (get is-active payment-info) ERR_RECURRING_PAYMENT_INACTIVE)
+    (map-set recurring-payments payment-id 
+      (merge payment-info {is-active: false})
+    )
+    (ok true)
+  )
+)
+
+(define-public (reactivate-recurring-payment (payment-id uint))
+  (let 
+    (
+      (caller tx-sender)
+      (payment-info (unwrap! (map-get? recurring-payments payment-id) ERR_RECURRING_PAYMENT_NOT_FOUND))
+      (family-id (get family-id payment-info))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+    )
+    (asserts! (or (is-eq caller (get creator payment-info)) (is-eq caller (get admin family-info))) ERR_UNAUTHORIZED)
+    (asserts! (not (get is-active payment-info)) ERR_RECURRING_PAYMENT_ALREADY_ACTIVE)
+    (map-set recurring-payments payment-id 
+      (merge payment-info 
+        {
+          is-active: true,
+          next-payment-due: (+ stacks-block-height (get frequency payment-info))
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-recurring-payment-amount (payment-id uint) (new-amount uint))
+  (let 
+    (
+      (caller tx-sender)
+      (payment-info (unwrap! (map-get? recurring-payments payment-id) ERR_RECURRING_PAYMENT_NOT_FOUND))
+      (family-id (get family-id payment-info))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+    )
+    (asserts! (or (is-eq caller (get creator payment-info)) (is-eq caller (get admin family-info))) ERR_UNAUTHORIZED)
+    (asserts! (> new-amount u0) ERR_INVALID_AMOUNT)
+    (map-set recurring-payments payment-id 
+      (merge payment-info {amount: new-amount})
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-recurring-payment-frequency (payment-id uint) (new-frequency uint))
+  (let 
+    (
+      (caller tx-sender)
+      (payment-info (unwrap! (map-get? recurring-payments payment-id) ERR_RECURRING_PAYMENT_NOT_FOUND))
+      (family-id (get family-id payment-info))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+    )
+    (asserts! (or (is-eq caller (get creator payment-info)) (is-eq caller (get admin family-info))) ERR_UNAUTHORIZED)
+    (asserts! (> new-frequency u0) ERR_INVALID_FREQUENCY)
+    (asserts! (<= new-frequency u1440) ERR_INVALID_FREQUENCY)
+    (map-set recurring-payments payment-id 
+      (merge payment-info 
+        {
+          frequency: new-frequency,
+          next-payment-due: (+ stacks-block-height new-frequency)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-recurring-payment-info (payment-id uint))
+  (map-get? recurring-payments payment-id)
+)
+
+(define-read-only (is-recurring-payment-due (payment-id uint))
+  (match (map-get? recurring-payments payment-id)
+    payment-info 
+      (and 
+        (get is-active payment-info)
+        (>= stacks-block-height (get next-payment-due payment-info))
+      )
+    false
+  )
+)
+
+(define-read-only (get-family-recurring-payments (family-id uint))
+  (map-get? family-recurring-payments {family-id: family-id, payment-id: u1})
+)
+
+(define-read-only (calculate-next-payment-amount (payment-id uint))
+  (match (map-get? recurring-payments payment-id)
+    payment-info 
+      (some (get amount payment-info))
+    none
+  )
+)
+
+(define-read-only (get-recurring-payment-status (payment-id uint))
+  (match (map-get? recurring-payments payment-id)
+    payment-info 
+      (some 
+        {
+          is-active: (get is-active payment-info),
+          is-due: (>= stacks-block-height (get next-payment-due payment-info)),
+          blocks-until-due: (if (>= stacks-block-height (get next-payment-due payment-info)) 
+                               u0 
+                               (- (get next-payment-due payment-info) stacks-block-height))
+        }
+      )
+    none
   )
 )
