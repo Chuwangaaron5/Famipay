@@ -14,10 +14,17 @@
 (define-constant ERR_RECURRING_PAYMENT_NOT_DUE (err u113))
 (define-constant ERR_RECURRING_PAYMENT_ALREADY_ACTIVE (err u114))
 (define-constant ERR_INVALID_FREQUENCY (err u115))
+(define-constant ERR_BUDGET_CATEGORY_NOT_FOUND (err u116))
+(define-constant ERR_BUDGET_CATEGORY_EXISTS (err u117))
+(define-constant ERR_BUDGET_LIMIT_EXCEEDED (err u118))
+(define-constant ERR_INVALID_BUDGET_LIMIT (err u119))
+(define-constant ERR_EXPENSE_NOT_FOUND (err u120))
 
 (define-data-var next-family-id uint u1)
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-recurring-payment-id uint u1)
+(define-data-var next-budget-category-id uint u1)
+(define-data-var next-expense-id uint u1)
 
 (define-map families 
   uint 
@@ -85,6 +92,44 @@
 
 (define-map family-recurring-payments 
   {family-id: uint, payment-id: uint} 
+  bool
+)
+
+(define-map budget-categories 
+  uint 
+  {
+    family-id: uint,
+    name: (string-ascii 50),
+    monthly-limit: uint,
+    current-month-spent: uint,
+    total-spent: uint,
+    created-by: principal,
+    created-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map family-budget-categories 
+  {family-id: uint, category-id: uint} 
+  bool
+)
+
+(define-map expenses 
+  uint 
+  {
+    family-id: uint,
+    category-id: uint,
+    amount: uint,
+    description: (string-ascii 200),
+    spender: principal,
+    proposal-id: uint,
+    created-at: uint,
+    month-year: uint
+  }
+)
+
+(define-map category-expenses 
+  {category-id: uint, expense-id: uint} 
   bool
 )
 
@@ -475,6 +520,208 @@
           blocks-until-due: (if (>= stacks-block-height (get next-payment-due payment-info)) 
                                u0 
                                (- (get next-payment-due payment-info) stacks-block-height))
+        }
+      )
+    none
+  )
+)
+
+(define-private (get-current-month-year)
+  (/ stacks-block-height u4320)
+)
+
+(define-public (create-budget-category (name (string-ascii 50)) (monthly-limit uint))
+  (let 
+    (
+      (caller tx-sender)
+      (family-id (unwrap! (map-get? member-families caller) ERR_NOT_MEMBER))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+      (category-id (var-get next-budget-category-id))
+      (member-info (unwrap! (map-get? family-members {family-id: family-id, member: caller}) ERR_NOT_MEMBER))
+    )
+    (asserts! (get is-active member-info) ERR_NOT_MEMBER)
+    (asserts! (> monthly-limit u0) ERR_INVALID_BUDGET_LIMIT)
+    (map-set budget-categories category-id 
+      {
+        family-id: family-id,
+        name: name,
+        monthly-limit: monthly-limit,
+        current-month-spent: u0,
+        total-spent: u0,
+        created-by: caller,
+        created-at: stacks-block-height,
+        is-active: true
+      }
+    )
+    (map-set family-budget-categories {family-id: family-id, category-id: category-id} true)
+    (var-set next-budget-category-id (+ category-id u1))
+    (ok category-id)
+  )
+)
+
+(define-public (update-budget-category-limit (category-id uint) (new-limit uint))
+  (let 
+    (
+      (caller tx-sender)
+      (category-info (unwrap! (map-get? budget-categories category-id) ERR_BUDGET_CATEGORY_NOT_FOUND))
+      (family-id (get family-id category-info))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+      (member-info (unwrap! (map-get? family-members {family-id: family-id, member: caller}) ERR_NOT_MEMBER))
+    )
+    (asserts! (get is-active member-info) ERR_NOT_MEMBER)
+    (asserts! (get is-active category-info) ERR_BUDGET_CATEGORY_NOT_FOUND)
+    (asserts! (> new-limit u0) ERR_INVALID_BUDGET_LIMIT)
+    (asserts! (or (is-eq caller (get created-by category-info)) (is-eq caller (get admin family-info))) ERR_UNAUTHORIZED)
+    (map-set budget-categories category-id 
+      (merge category-info {monthly-limit: new-limit})
+    )
+    (ok true)
+  )
+)
+
+(define-public (deactivate-budget-category (category-id uint))
+  (let 
+    (
+      (caller tx-sender)
+      (category-info (unwrap! (map-get? budget-categories category-id) ERR_BUDGET_CATEGORY_NOT_FOUND))
+      (family-id (get family-id category-info))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+      (member-info (unwrap! (map-get? family-members {family-id: family-id, member: caller}) ERR_NOT_MEMBER))
+    )
+    (asserts! (get is-active member-info) ERR_NOT_MEMBER)
+    (asserts! (get is-active category-info) ERR_BUDGET_CATEGORY_NOT_FOUND)
+    (asserts! (or (is-eq caller (get created-by category-info)) (is-eq caller (get admin family-info))) ERR_UNAUTHORIZED)
+    (map-set budget-categories category-id 
+      (merge category-info {is-active: false})
+    )
+    (ok true)
+  )
+)
+
+(define-public (create-expense (category-id uint) (amount uint) (description (string-ascii 200)) (proposal-id uint))
+  (let 
+    (
+      (caller tx-sender)
+      (category-info (unwrap! (map-get? budget-categories category-id) ERR_BUDGET_CATEGORY_NOT_FOUND))
+      (family-id (get family-id category-info))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+      (member-info (unwrap! (map-get? family-members {family-id: family-id, member: caller}) ERR_NOT_MEMBER))
+      (expense-id (var-get next-expense-id))
+      (current-month (get-current-month-year))
+      (proposal-info (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    )
+    (asserts! (get is-active member-info) ERR_NOT_MEMBER)
+    (asserts! (get is-active category-info) ERR_BUDGET_CATEGORY_NOT_FOUND)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-eq family-id (get family-id proposal-info)) ERR_PROPOSAL_NOT_FOUND)
+    (asserts! (get executed proposal-info) ERR_PROPOSAL_NOT_PASSED)
+    (let 
+      (
+        (new-month-spent (+ (get current-month-spent category-info) amount))
+        (new-total-spent (+ (get total-spent category-info) amount))
+      )
+      (asserts! (<= new-month-spent (get monthly-limit category-info)) ERR_BUDGET_LIMIT_EXCEEDED)
+      (map-set expenses expense-id 
+        {
+          family-id: family-id,
+          category-id: category-id,
+          amount: amount,
+          description: description,
+          spender: caller,
+          proposal-id: proposal-id,
+          created-at: stacks-block-height,
+          month-year: current-month
+        }
+      )
+      (map-set category-expenses {category-id: category-id, expense-id: expense-id} true)
+      (map-set budget-categories category-id 
+        (merge category-info 
+          {
+            current-month-spent: new-month-spent,
+            total-spent: new-total-spent
+          }
+        )
+      )
+      (var-set next-expense-id (+ expense-id u1))
+      (ok expense-id)
+    )
+  )
+)
+
+(define-public (reset-monthly-budget-spending (category-id uint))
+  (let 
+    (
+      (caller tx-sender)
+      (category-info (unwrap! (map-get? budget-categories category-id) ERR_BUDGET_CATEGORY_NOT_FOUND))
+      (family-id (get family-id category-info))
+      (family-info (unwrap! (map-get? families family-id) ERR_FAMILY_NOT_FOUND))
+    )
+    (asserts! (is-eq caller (get admin family-info)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active category-info) ERR_BUDGET_CATEGORY_NOT_FOUND)
+    (map-set budget-categories category-id 
+      (merge category-info {current-month-spent: u0})
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-budget-category-info (category-id uint))
+  (map-get? budget-categories category-id)
+)
+
+(define-read-only (get-expense-info (expense-id uint))
+  (map-get? expenses expense-id)
+)
+
+(define-read-only (get-family-budget-categories (family-id uint))
+  (map-get? family-budget-categories {family-id: family-id, category-id: u1})
+)
+
+(define-read-only (calculate-budget-remaining (category-id uint))
+  (match (map-get? budget-categories category-id)
+    category-info 
+      (some (- (get monthly-limit category-info) (get current-month-spent category-info)))
+    none
+  )
+)
+
+(define-read-only (is-budget-limit-exceeded (category-id uint) (additional-amount uint))
+  (match (map-get? budget-categories category-id)
+    category-info 
+      (> (+ (get current-month-spent category-info) additional-amount) (get monthly-limit category-info))
+    true
+  )
+)
+
+(define-read-only (get-budget-utilization-percentage (category-id uint))
+  (match (map-get? budget-categories category-id)
+    category-info 
+      (let 
+        (
+          (monthly-limit (get monthly-limit category-info))
+          (current-spent (get current-month-spent category-info))
+        )
+        (if (> monthly-limit u0)
+          (some (/ (* current-spent u100) monthly-limit))
+          none
+        )
+      )
+    none
+  )
+)
+
+(define-read-only (get-family-total-budget (family-id uint))
+  (some u0)
+)
+
+(define-read-only (get-family-budget-summary (family-id uint))
+  (match (map-get? families family-id)
+    family-info 
+      (some 
+        {
+          total-balance: (get total-balance family-info),
+          member-count: (get member-count family-info),
+          family-name: (get name family-info)
         }
       )
     none
